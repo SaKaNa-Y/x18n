@@ -4,7 +4,7 @@ import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { buildReport, fixture, project, serveStatic, startUi } from './workspace'
 
-test('edits a value in the grid and writes the locale file', async ({ page }) => {
+test('saves grid edits on Enter and leaves focus in search on blur', async ({ page }) => {
   const { root, dispose } = await fixture()
   const { info, child } = await startUi(root)
   try {
@@ -16,6 +16,96 @@ test('edits a value in the grid and writes the locale file', async ({ page }) =>
     await page.keyboard.press('Enter')
     await expect.poll(async () => JSON.parse(await readFile(join(root, 'src/locales/de.json'), 'utf8')).nav.about).toBe('Über uns')
     await expect(cell).toContainText('Über uns')
+    await expect(page.getByRole('grid')).toBeFocused()
+
+    // Clicking search saves the edit, but subsequent keystrokes belong to search.
+    await cell.dblclick()
+    await page.getByLabel('Value of nav.about in de').fill('Info')
+    const search = page.getByRole('textbox', { name: 'Search keys and values' })
+    await search.click()
+    await expect(cell).toContainText('Info')
+    await expect(search).toBeFocused()
+    await page.keyboard.type('refund')
+    await page.keyboard.press('Enter')
+    await expect(search).toHaveValue('refund')
+    await expect(page.getByRole('grid')).toBeFocused()
+    expect(JSON.parse(await readFile(join(root, 'src/locales/de.json'), 'utf8')).nav.about).toBe('Info')
+    expect(await readFile(join(root, 'src/App.vue'), 'utf8')).toContain(`v-t="'nav.about'"`)
+  }
+  finally {
+    child.kill()
+    await dispose()
+  }
+})
+
+test('a pending save respects later clicks and edits when grid rows move', async ({ page }) => {
+  const { root, dispose } = await fixture()
+  const { info, child } = await startUi(root)
+  try {
+    // Release each save after the next interaction, regardless of network speed.
+    let replies = Promise.resolve()
+    function holdReplies(): () => void {
+      const gate = Promise.withResolvers<void>()
+      replies = gate.promise
+      return gate.resolve
+    }
+    await page.routeWebSocket('**/*', (socket) => {
+      const server = socket.connectToServer()
+      server.onMessage(async (message) => {
+        await replies
+        socket.send(message)
+      })
+    })
+    await page.goto(info.link!)
+    await page.getByRole('link', { name: 'Keys', exact: true }).click()
+    // Fixing the placeholder removes the first row from this filtered list.
+    await page.getByText('With problems').click()
+    const cell = page.locator('[data-key="app.greeting"] [data-locale="de"]')
+    await cell.dblclick()
+    await page.getByLabel('Value of app.greeting in de').fill('Hallo {name}')
+    const releaseTab = holdReplies()
+    await page.keyboard.press('Tab')
+    const next = page.locator('[data-key="nav.about"] [data-locale="en"]')
+    await next.click()
+    releaseTab()
+    await expect(cell).toHaveCount(0)
+    await page.keyboard.press('Enter')
+    await expect(page.getByLabel('Value of nav.about in en')).toBeFocused()
+
+    // Without a later click, Tab advances to the next locale.
+    await page.getByLabel('Value of nav.about in en').fill('About us')
+    await page.keyboard.press('Tab')
+    await expect(next).toContainText('About us')
+    await expect(page.getByRole('grid')).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(page.getByLabel('Value of nav.about in de')).toBeFocused()
+
+    // A click outside the grid can leave no element focused.
+    await page.getByLabel('Value of nav.about in de').fill('Info')
+    const releaseEnter = holdReplies()
+    await page.keyboard.press('Enter')
+    await page.getByText('Arrows or j/k to move').click()
+    releaseEnter()
+    await expect(next).toHaveCount(0)
+    await expect(page.getByRole('grid')).not.toBeFocused()
+
+    // The first edit changes the search order while the second draft is still open.
+    await page.getByText('With problems').click()
+    await page.getByLabel('Search keys and values').fill('y')
+    await expect(page.getByRole('grid')).toHaveAttribute('aria-rowcount', '2')
+    const title = page.locator('[data-key="app.title"] [data-locale="en"]')
+    await title.dblclick()
+    await page.getByLabel('Value of app.title in en').fill('Discover my app')
+    const releaseBlur = holdReplies()
+    await page.locator('[data-key="unused"] [data-locale="en"]').dblclick()
+    const draft = page.getByLabel('Value of unused in en')
+    await draft.fill('Joyful work')
+    releaseBlur()
+    await expect(title).toContainText('Discover my app')
+    await expect(draft).toBeFocused()
+    await expect(draft).toHaveValue('Joyful work')
+    await page.keyboard.press('Escape')
+    expect(JSON.parse(await readFile(join(root, 'src/locales/en.json'), 'utf8')).unused).toBe('Nobody uses me')
   }
   finally {
     child.kill()

@@ -2,7 +2,7 @@
 import type { Fix, MessageLeaf, MessageState, ReviewType } from '@x18n/core'
 import type { KeyDetail, KeyRow, UiEditOp } from '../../../src/node/types'
 import type { MenuItem, MenuPosition } from '../../menu'
-import { onClickOutside, refDebounced, useVirtualList } from '@vueuse/core'
+import { onClickOutside, refDebounced, useEventListener, useVirtualList } from '@vueuse/core'
 import { fuzzyScore } from '@x18n/core'
 import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRoute, useRouter } from '#imports'
@@ -157,19 +157,36 @@ const editor = useTemplateRef<HTMLInputElement[]>('editor')
 
 // A key to put the cursor on once it shows up, after a rename.
 let follow: string | undefined
+let movingEditor = false
 
-watch(rows, () => {
-  const found = follow === undefined
+watch([rows, table], async ([next, current], [before, previous]) => {
+  // A save can remove a preceding row or change the search order.
+  const { row, col } = active.value
+  const key = before[row]?.key
+  const refreshed = current !== previous && current?.project === previous?.project
+  let found = follow === undefined
     ? -1
-    : rows.value.findIndex(row => row.key === follow)
-  if (found >= 0) {
+    : next.findIndex(entry => entry.key === follow)
+  if (found >= 0)
     follow = undefined
-    move(found, active.value.col)
+  else if (refreshed && key !== undefined && next[row]?.key !== key)
+    found = next.findIndex(entry => entry.key === key)
+  if (found >= 0) {
+    move(found, col)
+    // Moving a focused input in the DOM can fire blur during the render.
+    const input = editor.value?.[0]
+    if (input && input === document.activeElement) {
+      movingEditor = true
+      await nextTick()
+      movingEditor = false
+      if (document.activeElement === document.body && document.hasFocus())
+        input.focus()
+    }
     return
   }
   active.value = {
-    row: Math.min(active.value.row, Math.max(rows.value.length - 1, 0)),
-    col: active.value.col,
+    row: Math.min(row, Math.max(next.length - 1, 0)),
+    col,
   }
 })
 
@@ -206,12 +223,25 @@ async function startEdit(row: KeyRow, locale: string): Promise<void> {
   editor.value?.[0]?.focus()
 }
 
-async function commit(force = false): Promise<void> {
+let pendingFocus: typeof editing.value
+
+function cancelPendingFocus(): void {
+  pendingFocus = undefined
+}
+
+// A click can land on empty space or outside the iframe that hosts the grid.
+useEventListener(['pointerdown', 'focusin'], cancelPendingFocus, { capture: true })
+useEventListener('blur', cancelPendingFocus)
+
+async function commit(action: 'blur' | 'Enter' | 'Tab' | 'force'): Promise<void> {
   const edit = editing.value
   if (!edit)
     return
   editing.value = undefined
-  const result = await setMessage(edit.key, edit.locale, edit.draft, force)
+  pendingFocus = action === 'blur'
+    ? undefined
+    : edit
+  const result = await setMessage(edit.key, edit.locale, edit.draft, action === 'force')
   problem.value = result.applied
     ? undefined
     : {
@@ -220,7 +250,12 @@ async function commit(force = false): Promise<void> {
         value: edit.draft,
         message: result.problems.map(describeProblem).join('; '),
       }
+  if (pendingFocus !== edit)
+    return
+  pendingFocus = undefined
   containerProps.ref.value?.focus()
+  if (action === 'Tab')
+    move(active.value.row, active.value.col + 1)
 }
 
 function cancel(): void {
@@ -233,7 +268,7 @@ async function forceSave(): Promise<void> {
   if (!p)
     return
   editing.value = { key: p.key, locale: p.locale, draft: p.value }
-  await commit(true)
+  await commit('force')
 }
 
 function open(row: KeyRow): void {
@@ -288,10 +323,7 @@ function onEditorKey(event: KeyboardEvent): void {
   }
   else if (event.key === 'Enter' || event.key === 'Tab') {
     event.preventDefault()
-    void commit().then(() => {
-      if (event.key === 'Tab')
-        move(active.value.row, active.value.col + 1)
-    })
+    void commit(event.key)
   }
 }
 
@@ -830,7 +862,7 @@ function closeReview(): void {
               class="w-full bg-transparent outline-none"
               :aria-label="t('keys.editValue', { key: row.key, locale })"
               @keydown="onEditorKey"
-              @blur="commit()"
+              @blur="!movingEditor && commit('blur')"
             >
             <template v-else>
               <span class="truncate" dir="auto" :title="String(row.values[locale] ?? '')"><MessageText :value="row.values[locale]" inline /></span>
